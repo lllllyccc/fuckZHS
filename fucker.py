@@ -106,7 +106,13 @@ class Fucker:
 
         self.limit = abs(limit)                    # time limit for fucking, in minutes
         self.speed = speed and max(speed, 0.1)     # video play speed, Falsy values for default
-        self.end_thre = max(end_thre or 0, 0.0) or 0.91 # video play end threshold, above this will be considered as finished
+        # 完成阈值（修复）：平台只认 100%，0.91 会留 9% 的尾巴，表现就是「本地刷完、平台没完成」
+        # 不传 / 0 / 负数 -> 1.0（按 100% 判定）；1.0 -> 同上；>1 -> 强制重刷（已学过的视频也重刷一遍）
+        if end_thre is None:
+            end_thre = 1.0
+        self.end_thre = float(end_thre)
+        if self.end_thre <= 0:
+            self.end_thre = 1.0
         self.prefix = "  |"                        # prefix for tree view
         self.context = ObjDict(default=None)       # context for methods
         self.courses = ObjDict(default=None)       # store courses info
@@ -115,6 +121,10 @@ class Fucker:
         self.tree_view = tree_view
         self.progressbar_view = progressbar_view
         self.image_path = image_path
+        # 进度确认（修复）：刷完不信本地播放进度，一律回读平台，只认平台返回的 studyTime/watchState
+        self.verify_progress = True
+        self.stats = {}                            # 当前课程的平台确认统计，见 resetStats()
+        self.resetStats()
 
     @property # cannot directly manipulate _cookies property, we need to parse uuid from cookies
     def cookies(self) -> RequestsCookieJar:
@@ -438,6 +448,8 @@ class Fucker:
         ctx = self.getZhidaoContext(RAC_id)
         course = ctx.course
         chapters = ctx.chapters
+        self.resetStats()                                  # 修复：每门课重新统计平台确认情况
+        self.setTotalVideos(len(ctx.videos))
         
         # start fucking
         tprint(f"Fucking Zhidao course: {course.courseInfo.name or course.courseInfo.enName}")
@@ -481,6 +493,8 @@ class Fucker:
                             tprint(f"{prefix*3}##Failed: {e}"[:w_lim])
         except KeyboardInterrupt:
             logger.info("User interrupted")
+        finally:
+            self.summarizeCourse(RAC_id)                   # 修复：课程结束以平台确认为准
         wipeLine()
         tprint(prefix)
         tprint(f"\r{prefix}__Fucked course {course.courseInfo.name}, cost {time.time()-begin_time:.2f}s\n")
@@ -501,6 +515,7 @@ class Fucker:
             raise ValueError(f"Video {video_id} not found")
         if watch_state == 1 and self.end_thre <= 1.0:  # check end_thre in case someone wants to rewatch
             logger.info(f"Video {video.name} already watched")
+            self.markVideoVerified(video_id, True)      # 平台已确认，直接计入 verified
             return
         # get token id from pre learning note
         token_id = self.prelearningNote(RAC_id, video_id).studiedLessonDto.id
@@ -595,6 +610,8 @@ class Fucker:
                     f"fucking {video.videoId}" if answer is None else "answering quiz"
             progressBar(s, e, prefix=action, suffix="done", progressbar_view=self.progressbar_view)
         ##### end main event loop
+        # 修复：本地到点不算数，刷完回读平台，由 confirmZhidaoVideo 决定 verified / failed
+        self.confirmZhidaoVideo(RAC_id, video_id)
         time.sleep(random()+1) # old Joe needs more sleep
 
     def answerZhidao(self, q:dict):
@@ -895,6 +912,8 @@ class Fucker:
         root = self.getHikeContext(course_id).root
         
         prefix = self.prefix
+        self.resetStats()                                  # 修复：每门课重新统计平台确认情况
+        self.setTotalVideos(self.countHikeVideos(root))
         logger.info(f"Fucking Hike course {course_id} (total root chapters: {len(root)})")
         tprint(f"Fucking course {course_id} (total root chapters: {len(root)})")
         try:
@@ -902,6 +921,8 @@ class Fucker:
                 self._traverse(course_id, chapter)
         except KeyboardInterrupt:
             logger.info("user interrupted")
+        finally:
+            self.summarizeCourse(course_id)                # 修复：课程结束以平台确认为准
         logger.info(f"Fucked course {course_id}, cost {time.time()-begin_time}s")
         wipeLine()
         tprint(prefix)
@@ -938,6 +959,8 @@ class Fucker:
                 ret_time = self.saveStuStudyRecord(course_id,file_id,played_time,prev_time,start_date) # report progress
                 prev_time, played_time = ret_time, ret_time
             progressBar(played_time, end_time, prefix=f"fucking {file_id}", suffix="done", progressbar_view=self.progressbar_view)
+        # 修复：本地到点不算数，刷完回读平台，由 confirmHikeVideo 决定 verified / failed
+        self.confirmHikeVideo(course_id, file_id, played_time, start_date)
         logger.info(f"Fucked video {file_id} of course {course_id}, cost {time.time()-begin_time:.2f}s")
         time.sleep(random()+1) # more human-like
 
@@ -970,6 +993,8 @@ class Fucker:
 
             if file.studyTime >= file.totalTime*self.end_thre:
                 logger.debug(f"Skipped file {file.id}")
+                if file.dataType == 3:
+                    self.markVideoVerified(file.id, True)   # 平台早就确认过了，直接计入 verified
                 return
 
             try:
@@ -1038,6 +1063,146 @@ class Fucker:
         if rt is None:
             raise Exception("Failed to save study record")
         return rt
+
+#######################################
+# 进度确认 / 完成阈值（修复）
+# 原实现的问题：刷完只看本地播放到点，平台到底认没认，代码并不知道，
+# 于是「脚本说刷完了，平台进度还差一截」。这里统一改成：刷完回读平台，
+# 只有平台确认（studyTime/watchState 达到阈值）才算 verified，否则记 failed。
+#######################################
+    def resetStats(self):
+        """### 重置当前课程的平台确认统计"""
+        self.stats = {"total": 0, "verified": 0, "failed": 0, "items": {}}
+
+    def setTotalVideos(self, total:int):
+        """### 记录本课程待确认的视频总数，并输出面板可解析的 [meta] 行"""
+        self.stats["total"] = int(total or 0)
+        print(f"[meta] total_videos={self.stats['total']}", flush=True)
+
+    def markVideoVerified(self, video_id, ok:bool):
+        """
+        ### 记录某个视频的平台确认结果
+        * 同一个 id 只会算一次，允许从 failed 翻成 verified（重试成功会把失败计数减掉）
+        * 输出 `[meta] video_verified=1|0 id=<id>`，任何外层面板/日志采集都能直接读
+        """
+        vid = str(video_id)
+        items = self.stats.setdefault("items", {})
+        ok = bool(ok)
+        if vid in items:
+            if items[vid] == ok:
+                return
+            self.stats["verified" if items[vid] else "failed"] -= 1
+        items[vid] = ok
+        self.stats["verified" if ok else "failed"] += 1
+        print(f"[meta] video_verified={1 if ok else 0} id={vid}", flush=True)
+
+    def summarizeCourse(self, course_id):
+        """### 课程级汇总：只有平台确认数达到总数才算真刷完"""
+        verified, failed = self.stats.get("verified", 0), self.stats.get("failed", 0)
+        total = self.stats.get("total") or len(self.stats.get("items") or {})
+        total = max(total, verified + failed)   # 单独 -v 刷过视频时总数可能比树里统计的多
+        print(f"[meta] course_summary total={total} verified={verified} failed={failed}", flush=True)
+        if not total:
+            print(f"*课程 {course_id}: 没有从平台拿到视频完成信息", flush=True)
+        elif failed == 0 and verified >= total:
+            print(f"*课程 {course_id} 完成（平台已确认 {verified}/{total}）", flush=True)
+        else:
+            print(f"*课程 {course_id} 未完成（平台确认 {verified}/{total}，未确认 {failed}）"
+                  f"，重跑一遍只会补未确认的部分", flush=True)
+        logger.info(f"course {course_id} platform-confirmed: {verified}/{total}, failed {failed}")
+
+    @staticmethod
+    def _walkTreeLeaves(root):
+        """### 摊平课程资源树，只返回叶子节点（章节节点带 childList）"""
+        leaves, stack = [], list(root or [])
+        while stack:
+            node = stack.pop()
+            children = node.get("childList") or []
+            if children:
+                stack.extend(children)
+            else:
+                leaves.append(node)
+        return leaves
+
+    def countHikeVideos(self, root) -> int:
+        """### 统计树里真正要确认的视频数（hike: dataType == 3）"""
+        return sum(1 for f in self._walkTreeLeaves(root) if f.get("dataType") == 3)
+
+    def hikeFileProgress(self, course_id, file_id):
+        """
+        ### 回读 hike 单个文件在平台上的学习进度（强制重拉资源树，不读 ctx 缓存）
+        * 返回 `(studyTime, totalTime, done)`，找不到文件返回 None
+        """
+        root = self.queryResourceMenuTree(course_id)
+        target = None
+        for leaf in self._walkTreeLeaves(root):
+            if str(leaf.get("id")) == str(file_id):
+                target = leaf
+                break
+        if target is None:
+            return None
+        study = float(target.get("studyTime") or 0)
+        total = float(target.get("totalTime") or 0)
+        thre = min(self.end_thre, 1.0)   # >1 是强制重刷，判定仍按 100%
+        return study, total, (total <= 0) or (study >= total * thre)
+
+    def confirmHikeVideo(self, course_id, file_id, played_time:float, start_date:int):
+        """
+        ### hike 视频刷完后的平台确认
+        平台没确认就把「平台已记的学时 -> 阈值对应学时」这一段补报一次，再回读一次，
+        两种情况都记进 stats，不再由本地进度决定成败。
+        """
+        if not self.verify_progress:
+            return None
+        got = None
+        try:
+            got = self.hikeFileProgress(course_id, file_id)
+        except Exception as e:
+            logger.warning(f"回读平台进度失败 fileId={file_id}: {e}")
+        if got and got[2]:
+            self.markVideoVerified(file_id, True)
+            return got
+        # 平台没认出 100%：补一段记录再回读
+        try:
+            study = float(got[0]) if got else 0.0
+            total = float(got[1]) if got and got[1] else float(played_time)
+            target = max(total, float(played_time))
+            if target > study:
+                logger.info(f"补报剩余学时 fileId={file_id}: {study} -> {target}")
+                self.saveStuStudyRecord(course_id, file_id, target, study, start_date)
+        except Exception as e:
+            logger.warning(f"补报学时失败 fileId={file_id}: {e}")
+        try:
+            got = self.hikeFileProgress(course_id, file_id) or got
+        except Exception as e:
+            logger.warning(f"二次回读平台进度失败 fileId={file_id}: {e}")
+        self.markVideoVerified(file_id, bool(got and got[2]))
+        return got
+
+    def confirmZhidaoVideo(self, RAC_id, video_id):
+        """
+        ### 共享课视频刷完后的平台确认
+        只重查这一个视频的 study 状态（不重拉整门课），watchState==1 或 studyTotalTime 到阈值才算完成
+        """
+        if not self.verify_progress:
+            return None
+        done = False
+        try:
+            ctx = self.getZhidaoContext(RAC_id)
+            video = ctx.videos[video_id]
+            states = self.queryStudyInfo([video.lessonId], [video.id], ctx.course.recruitId)
+            states.default = ObjDict(default=False)
+            state = states.lv[str(video.id)] or states.lesson[str(video.lessonId)]
+            thre = min(self.end_thre, 1.0)
+            video_sec = float(video.videoSec or 0)
+            study = float(state.studyTotalTime or 0)
+            done = int(state.watchState or 0) == 1 or (video_sec > 0 and study >= video_sec * thre)
+            # 顺手把新状态写回 ctx，重刷时不会误判
+            video.watchState, video.studyTotalTime = state.watchState, state.studyTotalTime
+        except Exception as e:
+            logger.warning(f"回读平台进度失败 videoId={video_id}: {e}")
+        self.markVideoVerified(video_id, done)
+        return done
 
 # end of hike methods
 #######################################

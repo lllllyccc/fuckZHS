@@ -209,7 +209,7 @@ python main.py --fetch
 - `-p`, `--password`: 密码
 - `-q`, `--qrlogin`: 二维码登录，目前**强制开启**
 - `-s`, `--speed`: ~~**POWERR AND SPEEEEED!**~~ 指定播放速度, 想要秒过可以设个很高的值(e.g. 644), 但不推荐. 默认为浏览器观看能到的最大值
-- `-t`, `--threshold`: 完成时播放百分比, 高于该值视作完成, 想要重复刷课可以使用大于 `1.0` 的值, 例如 `2.0` 则会再刷一遍
+- `-t`, `--threshold`: 完成阈值。不传或 `1.0` = 按 100% 判定（默认，和平台口径一致）；想要重复刷课可以使用大于 `1.0` 的值, 例如 `2.0` 则会再刷一遍
 - `-l`, `--limit`: 单节课的时限, 如果您看得上内点习惯分就用吧
 - `-d`, `--debug`: 调试级日志记录, 会记录请求到日志 **_(可能包含账号密码, 别乱分享, 当心被盒武_**
 - `-f`, `--fetch`: 获取课程清单并存入 _execution.json_ 文件
@@ -228,6 +228,45 @@ python main.py --fetch
 
 ---
 
+### 进度确认与完成阈值（修复）
+
+这两处是对原有刷课逻辑的修正，不引入任何新玩法，只保证「脚本说刷完了」和「平台认了」是同一件事：
+
+**1. 完成阈值默认 100%**
+
+原来默认 `end_thre = 0.91`，本地少播 9% 也算完成，但平台那 9% 不会自动补，表现就是脚本报「刷完」、课程进度卡在 9x%。
+现在默认按 `1.0`（100%）判定，`-t` 语义不变：
+
+```text
+-t 不传 / 1.0  -> 100% 才算完成（默认）
+-t 2.0         -> 强制重刷，已学过的视频也重新刷一遍
+```
+
+**2. 刷完回读平台，只认平台确认**
+
+`fuckHikeVideo` / `fuckZhidaoVideo` 跑完不再直接算成功，而是回读平台：
+
+- 校内课：重新拉 `queryResourceMenuTree`，比较该 `fileId` 的 `studyTime / totalTime`；没到阈值就先补报一段剩余学时，再回读一次
+- 共享课：用 `queryStuyInfo` 重查这一个视频的 `watchState / studyTotalTime`，不看本地播放位置
+
+结果按视频记录，课程结束时汇总，输出可以直接被日志采集或面板解析：
+
+```text
+[meta] total_videos=42
+[meta] video_verified=1 id=1234567
+[meta] video_verified=0 id=1234568
+[meta] course_summary total=42 verified=41 failed=1
+*课程 114514 未完成（平台确认 41/42，未确认 1），重跑一遍只会补未确认的部分
+```
+
+也就是说：**平台没确认的视频不会被算成完成**，重跑只补没确认的那几个，不会把整门课重刷一遍。
+实现见 `fucker.py` 的 `resetStats` / `setTotalVideos` / `markVideoVerified` / `summarizeCourse` /
+`hikeFileProgress` / `confirmHikeVideo` / `confirmZhidaoVideo`。
+
+> 说明：本分支只包含上面这两处修复，不含智能体课程、章节测试、服务器面板/出口中转那些新增功能。
+
+---
+
 ### `API` 简介
 
 详见源码
@@ -239,10 +278,10 @@ from fucker import Fucker
 
 fucker = Fucker()
 # 或者更进阶一些
-fucker = Fucker(speed=1.5, end_thre=0.91)
+fucker = Fucker(speed=1.5, end_thre=1.0)
 # 以上控制播放速度以及终止临界值
 # speed: 校内学分课播放速度正常最高为1.25, 共享学分课为1.5, 但似乎更高的服务器也接受, 不过怕暴露就谨慎些吧
-# end_thre: 智慧树把高于一定百分比的进度视为完成, 0.91 保险一点
+# end_thre: 完成阈值, 默认 1.0 (平台只认 100%), >1 表示强制重刷; 刷完都会回读平台确认
 # 以上俩参数仅对视频有效, 其他的内容就只有进度0或1
 ```
 

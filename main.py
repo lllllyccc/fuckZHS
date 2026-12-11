@@ -93,7 +93,8 @@ parser.add_argument("-p", "--password", type=str,
 parser.add_argument("-s", "--speed", type=float,
                     help="Video Play Speed, default value is maximum speed found on site")
 parser.add_argument("-t", "--threshold", type=float,
-                    help="Video End Threshold, above this will be considered finished, overloaded when there are questions left unanswered")
+                    help="完成阈值（占视频总时长的比例）：不传或 1 = 100%%（平台口径，默认）；"
+                         ">1 = 强制重刷（已学过的视频也重刷）；刷完一律回读平台确认，不信本地进度")
 parser.add_argument("-l", "--limit", type=int, default=0,
                     help="Time Limit (in minutes, 0 for no limit), default is 0")
 parser.add_argument("-q", "--qrlogin", action="store_true",
