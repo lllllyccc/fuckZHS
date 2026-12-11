@@ -285,12 +285,24 @@ if args.aicourse:
 exec_list = getRealPath("execution.json")
 # fetch course list
 if args.fetch:
-    with open(exec_list, "w") as f:
+    # 修复：共享课/校内课任一列表失败都要把另一份写进 execution.json，别整条命令挂掉
+    try:
         zhidao_ids = [{"name": c.courseName, "id": c.secret}
                       for c in fucker.getZhidaoList()]
+    except Exception as e:
+        logger.exception(e)
+        print(f"*共享课列表拿不到，跳过：{e}", flush=True)
+        zhidao_ids = []
+    try:
         hike_ids = [{"name": c.courseName, "id": str(
             c.courseId)} for c in fucker.getHikeList()]
+    except Exception as e:
+        logger.exception(e)
+        print(f"*校内课列表拿不到，跳过：{e}", flush=True)
+        hike_ids = []
+    with open(exec_list, "w") as f:
         json.dump(zhidao_ids + hike_ids, f, indent=4, ensure_ascii=False)
+    print(f"*已写入 {len(zhidao_ids + hike_ids)} 门课程到 {exec_list}", flush=True)
     exit(0)
 
 # get courses from file if not specified

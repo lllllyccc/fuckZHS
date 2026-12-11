@@ -307,14 +307,25 @@ class Fucker:
 
     def fuckWhatever(self):
         """Fuck whatever is found"""
-        zhidao_ids = [c.secret for c in self.getZhidaoList()]
+        # 修复：课程列表接口单独失败（401 Forbidden / WAF / 该账号没开通共享课）不再把整个进程带走
+        zhidao_ids = []
+        try:
+            zhidao_ids = [c.secret for c in self.getZhidaoList()]
+        except Exception as e:
+            logger.exception(e)
+            print(f"*共享课列表拿不到，跳过（不影响校内课）：{e}", flush=True)
         for i in zhidao_ids:
             try:
                 self.fuckZhidaoCourse(i)
             except Exception as e:
                 logger.exception(e)
                 continue
-        hike_ids = [c.courseId for c in self.getHikeList()]
+        hike_ids = []
+        try:
+            hike_ids = [c.courseId for c in self.getHikeList()]
+        except Exception as e:
+            logger.exception(e)
+            print(f"*校内课列表拿不到，跳过：{e}", flush=True)
         for i in hike_ids:
             try:
                 self.fuckHikeCourse(i)
