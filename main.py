@@ -350,6 +350,54 @@ if args.fetch:
     print(f"*已写入 {len(zhidao_ids + hike_ids)} 门课程到 {exec_list}", flush=True)
     done("*课程清单已更新")
 
+def _listCourses():
+    """拉当前账号的课程清单 -> [(来源, id, 名称), ...]"""
+    items = []
+    try:
+        for c in fucker.getZhidaoList():
+            items.append(("共享", str(c.secret), getattr(c, "courseName", "") or ""))
+    except Exception as e:
+        print(f"*共享课列表拿不到：{e}", flush=True)
+    try:
+        for c in fucker.getHikeList():
+            items.append(("校内", str(c.courseId), getattr(c, "courseName", "") or ""))
+    except Exception as e:
+        print(f"*校内课列表拿不到：{e}", flush=True)
+    return items
+
+
+def _pickCourses(items):
+    """列清单让用户选：编号可多选，a=全部，q/回车=不刷"""
+    print("\n========== 课程清单 ==========", flush=True)
+    for i, (src, cid, name) in enumerate(items, 1):
+        print(f"  {i:>2}. [{src}] {name}  ({cid})", flush=True)
+    print("   a  = 全部刷", flush=True)
+    print("   q  = 退出", flush=True)
+    try:
+        raw = input("\n要刷哪几门课？（编号，空格/逗号分隔）: ").strip()
+    except EOFError:
+        return []
+    if not raw or raw.lower() in ("q", "quit", "exit"):
+        return []
+    if raw.lower() in ("a", "all", "*"):
+        return [cid for _, cid, _ in items]
+    picked = []
+    for tok in re.split(r"[\s,，、]+", raw):
+        if tok.isdigit() and 1 <= int(tok) <= len(items):
+            picked.append(items[int(tok) - 1][1])
+    return picked
+
+
+# 修复：没有 -c 时先列课程让你选（原版扫码后直接全刷，没有选择这一步）
+if not course and (os.environ.get("FUCKZHS_FORCE_PICK") == "1" or (sys.stdin and sys.stdin.isatty())):
+    _items = _listCourses()
+    if _items:
+        course = _pickCourses(_items)
+        if not course:
+            done("*没有选择课程，已退出")
+    else:
+        print("*没拉到课程清单（cookie 可能失效），回退到 execution.json", flush=True)
+
 # get courses from file if not specified
 if not course and os.path.isfile(exec_list):
     # 修复：原来按系统默认编码读写（Windows 是 GBK），换编辑器改完再跑会 json 解析失败
