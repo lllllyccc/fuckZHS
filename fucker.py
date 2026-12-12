@@ -218,6 +218,7 @@ class Fucker:
             qrToken = r["qrToken"]
             img = b64decode(r["img"])
             if self.image_path != "": # 路径非空时保存图片到指定路径
+                os.makedirs(self.image_path, exist_ok=True)  # 目录不存在就建，否则 open 会抛 FileNotFoundError（扫码前就挂）
                 image_path = f"{os.path.join(self.image_path, time.strftime('%Y-%m-%dT%H-%M-%S'))}.png"
                 with open(image_path, "wb") as f:
                     f.write(img)
