@@ -11,6 +11,42 @@ from logger import logger
 from ObjDict import ObjDict
 from utils import showImage, cookie_jar_to_list
 from utils import getConfigPath, getRealPath, versionCmp
+import sys
+import traceback
+
+# 修复：控制台编码为 cp936 时，平台视频标题里的零宽字符（U+200C 之类）会让 print 抛
+# UnicodeEncodeError，异常冒到顶层直接把进程带走（看起来就是扫码后闪退）。无法编码的字符改成替换。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+
+def _pauseClose():
+    """有终端（双击运行）就等一次回车，别让窗口一闪而过"""
+    try:
+        if sys.stdin and sys.stdin.isatty():
+            input("\n*按回车关闭窗口…")
+    except Exception:
+        pass
+
+
+def _excepthook(exc_type, exc, tb):
+    traceback.print_exception(exc_type, exc, tb)
+    _pauseClose()
+
+
+# 未捕获异常的兜底：先打印完整 traceback，再留住窗口（原来会直接关掉，看不出问题）
+sys.excepthook = _excepthook
+
+
+def done(msg: str = "", code: int = 0):
+    """统一收尾：打印状态 -> 留窗 -> 退出"""
+    if msg:
+        print(f"\n{msg}（退出码 {code}）", flush=True)
+    _pauseClose()
+    sys.exit(code)
 
 DEFAULT_CONFIG = {
     "username": "",
@@ -158,8 +194,7 @@ if args.proxy:  # parse proxy
             proxies["https"] = args.proxy
             proxies["socks5"] = args.proxy
         case [schema]:
-            print(f"*Unsupported proxy type: {schema}")
-            exit(1)
+            done(f"*Unsupported proxy type: {schema}", 1)
 
 # check update
 with open(getRealPath("meta.json"), "r") as f:
@@ -219,7 +254,7 @@ if not cookies_loaded:
                           indent=2, ensure_ascii=False)
     except Exception as e:
         print(e)
-        exit(1)
+        done("*登录失败", 1)
 
 # you can add cookies manually by setting cookies property of a Fucker instance
 # notice that cookies of zhihuishu.com expires if you login again in somewhere else
@@ -265,8 +300,7 @@ if args.aicourse:
         try:
             validate_config(config)
         except ValueError as e:
-            print(f"配置错误: {e}")
-            exit(1)
+            done(f"配置错误: {e}", 1)
 
         if args.noexam:
             no_exam = True
@@ -278,8 +312,7 @@ if args.aicourse:
         logger.exception(e)
         print(f"Error when fucking AI course {course_id}:\n{e}")
     finally:
-        print("AI exam finished")
-        exit(0)
+        done("AI exam finished", 0)
 
 
 exec_list = getRealPath("execution.json")
@@ -303,7 +336,7 @@ if args.fetch:
     with open(exec_list, "w") as f:
         json.dump(zhidao_ids + hike_ids, f, indent=4, ensure_ascii=False)
     print(f"*已写入 {len(zhidao_ids + hike_ids)} 门课程到 {exec_list}", flush=True)
-    exit(0)
+    done("*课程清单已更新")
 
 # get courses from file if not specified
 if not course and os.path.isfile(exec_list):
@@ -311,13 +344,12 @@ if not course and os.path.isfile(exec_list):
         try:
             course = [str(c["id"]) for c in json.load(f)]
         except Exception as e:
-            print(f"*Failed to load course list from file: {e}")
-            exit(1)
+            done(f"*Failed to load course list from file: {e}", 1)
 
 # still not found?
 if not course:
     fucker.fuckWhatever()
-    exit(0)
+    done()
 
 # auto detect mode
 for c in course.copy():
@@ -346,3 +378,5 @@ if args.videos:
 # fucker.fuckVideo(course_id="", file_id="")
 
 # check the source code or README to find more info
+
+done("*全部任务结束")
