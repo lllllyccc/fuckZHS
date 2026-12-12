@@ -345,21 +345,36 @@ if args.fetch:
         logger.exception(e)
         print(f"*校内课列表拿不到，跳过：{e}", flush=True)
         hike_ids = []
-    with open(exec_list, "w") as f:
+    with open(exec_list, "w", encoding="utf-8") as f:
         json.dump(zhidao_ids + hike_ids, f, indent=4, ensure_ascii=False)
     print(f"*已写入 {len(zhidao_ids + hike_ids)} 门课程到 {exec_list}", flush=True)
     done("*课程清单已更新")
 
 # get courses from file if not specified
 if not course and os.path.isfile(exec_list):
-    with open(exec_list, "r") as f:
+    # 修复：原来按系统默认编码读写（Windows 是 GBK），换编辑器改完再跑会 json 解析失败
+    data = None
+    for _enc in ("utf-8-sig", "gbk"):
         try:
-            course = [str(c["id"]) for c in json.load(f)]
+            with open(exec_list, "r", encoding=_enc) as f:
+                data = json.load(f)
+            break
+        except UnicodeDecodeError:
+            continue
         except Exception as e:
             done(f"*Failed to load course list from file: {e}", 1)
+    if data is None:
+        done("*execution.json 编码认不出来（既非 UTF-8 也非 GBK），请另存为 UTF-8", 1)
+    try:
+        course = [str(c["id"]) for c in data]
+    except Exception as e:
+        done(f"*Failed to load course list from file: {e}", 1)
+    print(f"*从 execution.json 读到 {len(course)} 门课程（要改课程直接编辑这个文件）", flush=True)
 
 # still not found?
 if not course:
+    print("*没有指定课程，也没有 execution.json —— 按原版行为：刷账号下全部课程", flush=True)
+    print("*只想刷一部分：先 python main.py --fetch，再编辑 execution.json 删掉不想刷的", flush=True)
     fucker.fuckWhatever()
     done()
 
