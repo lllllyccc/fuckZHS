@@ -222,20 +222,32 @@ if save_cookies and os.path.exists(cookies_path):
     with open(cookies_path, 'r') as f:
         raw = f.read() or '{}'
         cookies = json.loads(raw)
-    with suppress(Exception):
+    # 修复：原来整个搬运包在一个 suppress 里，共享课列表只要 401（很常见）就把
+    # 「用已存 cookies」整段放弃 → 明明存了 cookies.json 还每次都要重新扫码。
+    # 现在：cookies 解析成功 + 校内课列表探活成功 = 直接复用；预热 context 失败只告警。
+    try:
         fucker.cookies = cookies
-        ls = fucker.getZhidaoList()
-        if ls:
-            fucker.getZhidaoContext(ls[-1].secret)
-        ls = fucker.getHikeList()
-        if ls:
-            fucker.getHikeContext(ls[-1].courseId)
-
-        ls = fucker.getZhidaoAiList()
-        if ls:
-            pass
-        print("Successfully recovered from saved cookies\n")
-        cookies_loaded = True
+        alive = True
+        try:
+            fucker.getHikeList()
+        except Exception as e:
+            alive = False
+            logger.warning(f"saved cookies seem expired: {e}")
+        if alive:
+            with suppress(Exception):
+                ls = fucker.getZhidaoList()
+                if ls:
+                    fucker.getZhidaoContext(ls[-1].secret)
+            with suppress(Exception):
+                ls = fucker.getHikeList()
+                if ls:
+                    fucker.getHikeContext(ls[-1].courseId)
+            with suppress(Exception):
+                fucker.getZhidaoAiList()
+            print("Successfully recovered from saved cookies\n")
+            cookies_loaded = True
+    except Exception as e:
+        print(f"*保存的 cookies 不可用，需要重新扫码：{e}")
 
 
 # first you need to login to get cookies
