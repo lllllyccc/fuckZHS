@@ -1977,16 +1977,21 @@ class Fucker:
     CHEAT_MAX_RATIO = 5.0      # 单视频累计上限倍数（实测）
     CHEAT_MAX_CHUNK = 1200     # 单次上报最大增量（实测）
 
-    def cheatZhidaoVideo(self, RAC_id, video_id, ratio: float = 1.0, chunk: int = 600,
-                         delay: float = 0.4, ctx=None):
-        """### 把单个共享课视频的学时顶到 ratio x videoSec（上限 5 倍），并回读"""
+    def cheatZhidaoVideo(self, RAC_id, video_id, ratio: float = None, chunk: int = 600,
+                         delay: float = 0.4, ctx=None, ratio_min: float = 1.0,
+                         ratio_max: float = 1.5):
+        """### 把单个共享课视频的学时顶到 (ratio_min~ratio_max) x videoSec（上限 5 倍），并回读
+        * `ratio` 给了就用固定倍数；不给则在 [ratio_min, ratio_max] 里随机（默认 1.0~1.5）
+        """
         import base64 as _b64
         ctx = ctx or self.getZhidaoContext(RAC_id)
         video = ctx.videos[video_id]
         sec = int(float(video.videoSec or 0))
         if sec <= 0:
             return None
-        target = int(min(sec * min(ratio, self.CHEAT_MAX_RATIO), sec * self.CHEAT_MAX_RATIO))
+        use_ratio = float(ratio) if ratio else uniform(max(ratio_min, 0.1), max(ratio_max, ratio_min))
+        use_ratio = min(use_ratio, self.CHEAT_MAX_RATIO)
+        target = int(sec * use_ratio)
         chunk = max(60, min(int(chunk), self.CHEAT_MAX_CHUNK))
         token = self.prelearningNote(RAC_id, video_id).studiedLessonDto.id
         token = _b64.b64encode(str(token).encode()).decode()
@@ -2022,10 +2027,11 @@ class Fucker:
             state = (st.lv or {}).get(str(video.id)) or (st.lesson or {}).get(str(video.lessonId)) or {}
             after = int(float(state.get("studyTotalTime", 0) or 0))
         return {"video": str(video_id), "videoSec": sec, "target": target,
-                "sent": sent, "after": after}
+                "ratio": round(use_ratio, 3), "sent": sent, "after": after}
 
-    def cheatZhidaoCourse(self, RAC_id, ratio: float = 1.0, chunk: int = 600, delay: float = 0.4):
-        """### 整门共享课：逐个视频把学时顶到 ratio 倍（跳过已达标的）"""
+    def cheatZhidaoCourse(self, RAC_id, ratio: float = None, chunk: int = 600, delay: float = 0.4,
+                          ratio_min: float = 1.0, ratio_max: float = 1.5):
+        """### 整门共享课：逐个视频把学时顶到 (ratio 或 ratio_min~ratio_max 随机) 倍，跳过已达标的"""
         tprint = print if self.tree_view else lambda *a, **k: None
         self.resetStats()
         ctx = self.getZhidaoContext(RAC_id)
@@ -2033,7 +2039,8 @@ class Fucker:
         self.setTotalVideos(len(vids))
         results = []
         for i, v in enumerate(vids, start=1):
-            r = self.cheatZhidaoVideo(RAC_id, v.videoId, ratio, chunk, delay, ctx=ctx)
+            r = self.cheatZhidaoVideo(RAC_id, v.videoId, ratio, chunk, delay, ctx=ctx,
+                                      ratio_min=ratio_min, ratio_max=ratio_max)
             if r:
                 results.append(r)
                 tprint(f"{self.prefix}  {i}/{len(vids)} video={r['video']} "
@@ -2044,8 +2051,9 @@ class Fucker:
         self.summarizeCourse(RAC_id)
         return results
 
-    def cheatHikeCourse(self, course_id, ratio: float = 1.0, chunk: int = 600, delay: float = 0.4):
-        """### 整门校内课：逐个 file 用 saveStuStudyRecord 把 studyTime 顶到 ratio 倍"""
+    def cheatHikeCourse(self, course_id, ratio: float = None, chunk: int = 600, delay: float = 0.4,
+                        ratio_min: float = 1.0, ratio_max: float = 1.5):
+        """### 整门校内课：逐个 file 用 saveStuStudyRecord 把 studyTime 顶到 (ratio 或随机) 倍"""
         tprint = print if self.tree_view else lambda *a, **k: None
         root = self.getHikeContext(course_id).root
         leaves = [f for f in self._walkTreeLeaves(root) if f.get("dataType") == 3]
@@ -2057,7 +2065,9 @@ class Fucker:
             cur = int(float(f_.get("studyTime") or 0))
             if total <= 0:
                 continue
-            target = int(min(total * min(ratio, self.CHEAT_MAX_RATIO), total * self.CHEAT_MAX_RATIO))
+            use_ratio = float(ratio) if ratio else uniform(max(ratio_min, 0.1), max(ratio_max, ratio_min))
+            use_ratio = min(use_ratio, self.CHEAT_MAX_RATIO)
+            target = int(total * use_ratio)
             chunk = max(60, min(int(chunk), self.CHEAT_MAX_CHUNK))
             start_date = int((time.time() - 30) * 1000)
             sent = 0

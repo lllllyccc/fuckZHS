@@ -178,8 +178,12 @@ parser.add_argument("--agent-relogin", action="store_true",
 
 parser.add_argument("--cheat", action="store_true",
                     help="欺骗式刷课：不真实播放，直接伪造学时/页标记")
-parser.add_argument("--cheat-ratio", type=float, default=1.0,
-                    help="目标学时倍数（默认 1.0=视频总长；实测服务端上限 5 倍）")
+parser.add_argument("--cheat-ratio", type=float, default=None,
+                    help="固定倍数（给了就所有视频一个值）；不给则按 --cheat-ratio-min/max 随机")
+parser.add_argument("--cheat-ratio-min", type=float, default=1.0,
+                    help="随机倍数下限，默认 1.0（=视频总长）")
+parser.add_argument("--cheat-ratio-max", type=float, default=1.5,
+                    help="随机倍数上限，默认 1.5（实测服务端硬上限 5.0）")
 parser.add_argument("--cheat-chunk", type=int, default=600,
                     help="单次上报增量秒数，默认 600（实测 >1200 会被静默丢弃）")
 parser.add_argument("--cheat-delay", type=float, default=0.4,
@@ -511,10 +515,12 @@ for c in course.copy():
             if args.cheat:
                 if re.match(r".*[a-zA-Z].*", str(c)):
                     fucker.cheatZhidaoCourse(str(c), ratio=args.cheat_ratio,
-                                             chunk=args.cheat_chunk, delay=args.cheat_delay)
+                                             chunk=args.cheat_chunk, delay=args.cheat_delay,
+                                             ratio_min=args.cheat_ratio_min, ratio_max=args.cheat_ratio_max)
                 else:
                     fucker.cheatHikeCourse(str(c), ratio=args.cheat_ratio,
-                                           chunk=args.cheat_chunk, delay=args.cheat_delay)
+                                           chunk=args.cheat_chunk, delay=args.cheat_delay,
+                                           ratio_min=args.cheat_ratio_min, ratio_max=args.cheat_ratio_max)
             else:
                 fucker.fuckCourse(course_id=c)
             course.remove(c)
