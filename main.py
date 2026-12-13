@@ -191,6 +191,77 @@ parser.add_argument("--cheat-delay", type=float, default=0.4,
 
 args = parser.parse_args()
 
+# ---- 交互菜单：双击/无参数时让你选"用哪种方式刷" ----
+def _menu(parent):
+    """返回 (mode, extra)；mode: play/cheat/agent/fetch/quit"""
+    print("\n========== fuckZHS 03 请选择 ==========", flush=True)
+    print("  1) 真播放刷课（播放视频并上报，默认）", flush=True)
+    print("  2) 伪造学时（不播放，按 1.0~1.5 倍随机补）", flush=True)
+    print("  3) 智能体课程（逐页标记已学）", flush=True)
+    print("  4) 只拉课程清单（写 execution.json）", flush=True)
+    print("  5) 退出", flush=True)
+    try:
+        raw = input("输入编号 [1]: ").strip() or "1"
+    except EOFError:
+        return "quit", {}
+    if raw == "2":
+        try:
+            rng = input("倍数区间 [1.0-1.5]: ").strip()
+        except EOFError:
+            rng = ""
+        lo, hi = 1.0, 1.5
+        if rng:
+            with suppress(Exception):
+                a, b = rng.replace("~", "-").split("-")
+                lo, hi = float(a), float(b)
+            if lo > hi:
+                lo, hi = hi, lo
+        return "cheat", {"ratio_min": lo, "ratio_max": hi}
+    if raw == "3":
+        try:
+            how = input("刷全部智能体课程？[Y/n] ").strip().lower()
+        except EOFError:
+            how = ""
+        if how in ("n", "no"):
+            try:
+                cid = input("智能体课程 courseId（留空=仍然全部）: ").strip()
+            except EOFError:
+                cid = ""
+            return "agent", {"course_id": cid}
+        return "agent", {"course_id": ""}
+    if raw == "4":
+        return "fetch", {}
+    if raw in ("5", "q", "quit", "exit"):
+        return "quit", {}
+    return "play", {}
+
+
+_auto_menu = (os.environ.get("FUCKZHS_FORCE_MENU") == "1" or (sys.stdin and sys.stdin.isatty())) and not any([
+    args.course, args.videos, args.fetch, args.cheat, args.agent, args.agent_all,
+    args.aicourse, args.agent_list,
+])
+if _auto_menu:
+    _mode, _extra = _menu(parser)
+    if _mode == "quit":
+        done("*已退出")
+    if _mode == "cheat":
+        args.cheat = True
+        args.cheat_ratio_min = _extra["ratio_min"]
+        args.cheat_ratio_max = _extra["ratio_max"]
+        print(f"*模式：伪造学时（{_extra['ratio_min']}~{_extra['ratio_max']} 倍随机）", flush=True)
+    elif _mode == "agent":
+        if _extra.get("course_id"):
+            args.agent = [_extra["course_id"]]
+        else:
+            args.agent_all = True
+        print("*模式：智能体课程", flush=True)
+    elif _mode == "fetch":
+        args.fetch = True
+        print("*模式：只拉课程清单", flush=True)
+    else:
+        print("*模式：真播放刷课", flush=True)
+
+
 course = args.course
 username = args.username or config.username
 password = args.password or config.password
@@ -309,76 +380,6 @@ if not cookies_loaded:
     except Exception as e:
         print(e)
         done("*登录失败", 1)
-
-# ---- 交互菜单：双击/无参数时让你选"用哪种方式刷" ----
-def _menu(parent):
-    """返回 (mode, extra)；mode: play/cheat/agent/fetch/quit"""
-    print("\n========== fuckZHS 03 请选择 ==========", flush=True)
-    print("  1) 真播放刷课（播放视频并上报，默认）", flush=True)
-    print("  2) 伪造学时（不播放，按 1.0~1.5 倍随机补）", flush=True)
-    print("  3) 智能体课程（逐页标记已学）", flush=True)
-    print("  4) 只拉课程清单（写 execution.json）", flush=True)
-    print("  5) 退出", flush=True)
-    try:
-        raw = input("输入编号 [1]: ").strip() or "1"
-    except EOFError:
-        return "quit", {}
-    if raw == "2":
-        try:
-            rng = input("倍数区间 [1.0-1.5]: ").strip()
-        except EOFError:
-            rng = ""
-        lo, hi = 1.0, 1.5
-        if rng:
-            with suppress(Exception):
-                a, b = rng.replace("~", "-").split("-")
-                lo, hi = float(a), float(b)
-            if lo > hi:
-                lo, hi = hi, lo
-        return "cheat", {"ratio_min": lo, "ratio_max": hi}
-    if raw == "3":
-        try:
-            how = input("刷全部智能体课程？[Y/n] ").strip().lower()
-        except EOFError:
-            how = ""
-        if how in ("n", "no"):
-            try:
-                cid = input("智能体课程 courseId（留空=仍然全部）: ").strip()
-            except EOFError:
-                cid = ""
-            return "agent", {"course_id": cid}
-        return "agent", {"course_id": ""}
-    if raw == "4":
-        return "fetch", {}
-    if raw in ("5", "q", "quit", "exit"):
-        return "quit", {}
-    return "play", {}
-
-
-_auto_menu = (os.environ.get("FUCKZHS_FORCE_MENU") == "1" or (sys.stdin and sys.stdin.isatty())) and not any([
-    args.course, args.videos, args.fetch, args.cheat, args.agent, args.agent_all,
-    args.aicourse, args.agent_list,
-])
-if _auto_menu:
-    _mode, _extra = _menu(parser)
-    if _mode == "quit":
-        done("*已退出")
-    if _mode == "cheat":
-        args.cheat = True
-        args.cheat_ratio_min = _extra["ratio_min"]
-        args.cheat_ratio_max = _extra["ratio_max"]
-        print(f"*模式：伪造学时（{_extra['ratio_min']}~{_extra['ratio_max']} 倍随机）", flush=True)
-    elif _mode == "agent":
-        if _extra.get("course_id"):
-            args.agent = [_extra["course_id"]]
-        else:
-            args.agent_all = True
-        print("*模式：智能体课程", flush=True)
-    elif _mode == "fetch":
-        args.fetch = True
-        print("*模式：只拉课程清单", flush=True)
-    else:
-        print("*模式：真播放刷课", flush=True)
 
 # ---- 智能体课程：登录态可用后执行 ----
 if args.agent or args.agent_all:
