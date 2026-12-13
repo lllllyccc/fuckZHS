@@ -660,3 +660,50 @@ def sign(p:dict):
 祝您学习像 Anya 一样好, 料理如 Yor 一般出色!
 ![bonus](./images/bonus.jpg)
 (sauce: Pixiv; pid:[97128620](https://www.pixiv.net/en/artworks/97128620)) **_放 GitHub 仓库不能算转载吧?_**
+
+---
+
+## 03 分支：欺骗式刷课（cheat mode）
+
+`03-cheat-mode` = 01 的修复 + 两类"不真实播放"的能力，全部在 2026-12 用真实账号实测过。
+
+### 新增命令行
+
+| 参数 | 作用 |
+|---|---|
+| `--cheat` | 开启欺骗模式：不播放视频，直接伪造学时 |
+| `--cheat-ratio` | 目标学时倍数（默认 1.0 = 视频总长；上限 5.0） |
+| `--cheat-chunk` | 单次上报增量秒数，默认 600 |
+| `--cheat-delay` | 两次上报间隔，默认 0.4s |
+| `-ag/--agent` | 智能体课程 courseId，可多个 |
+| `--agent-all` | 刷当前账号下全部智能体课程 |
+| `--agent-list` | 只列课堂，不上报 |
+| `--agent-cookie` | polymas 的 Cookie 头（不填走智慧树 SSO 自动换票） |
+| `--agent-duration` / `--agent-duration-chunk` | 给智能体课堂补学习时长（秒 / 单次秒数） |
+
+### 示例
+
+```powershell
+# 共享课：学时顶到 3 倍（只补差额，已达标的不动）
+python main.py --cheat -c 4e5e5a5e435e4859454a585959445b425c --cheat-ratio 3
+
+# 智能体课程：靠 SSO 拿登录态，逐页标记已学
+python main.py --agent-all
+python main.py --agent-list -ag 9VDE91Zl29UkW679ODjG
+```
+
+### 实测到的服务端约束（重要）
+
+1. **共享课**: `saveDatabaseIntervalTimeV2` 的 `totalStudyTime` 是绝对位置，可以超过 `videoSec`；
+   但**单个视频累计上限 = 5 × videoSec**，到顶后再报不再增长。
+2. **单次上报增量 > ~1200s 会被静默丢弃**（返回仍是 `code=0`），所以默认分片 600s。
+3. **请求间隔没有限制**：0.4s 连发都能落地。
+4. **智能体课程**: 进度 = PPT 页 `isLearn`，与播放时长无关；`savePptPageStudent` **必须带 `courseId`**，
+   缺了返回 `500 操作失败`（01/旧版 agent 代码就是缺这个字段）。
+5. **校内课**: `saveStuStudyRecord` 的 `studyTotalTime` 是增量，签名可离线伪造；
+   实测环境里那几门课资源树为空，未能验证是否有 5 倍上限。
+
+### 风险提示
+
+把每个视频都顶到 5 倍，会让 `studyTotalTime / videoSec` 精确等于 **5.00**，后台一眼可见。
+需要更像真人就把 `--cheat-ratio` 设在 1.5~3.0 之间并配合随机分片。

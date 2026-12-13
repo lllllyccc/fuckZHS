@@ -155,6 +155,36 @@ parser.add_argument("-ai", "--aicourse", type=str, nargs=2,
 parser.add_argument("--noexam", type=bool,
                     help="Disable AI exam")
 
+parser.add_argument("-ag", "--agent", type=str, nargs="+",
+                    help="智能体课程 courseId（URL 里 agent-course-full/<courseId>），可传多个")
+parser.add_argument("--agent-all", action="store_true",
+                    help="刷当前账号下所有智能体课程")
+parser.add_argument("--agent-cookie", type=str,
+                    help="cloudapi.polymas.com 的 Cookie 头，或 \"@agent_cookie.txt\"；不填就走 SSO")
+parser.add_argument("--agent-list", action="store_true",
+                    help="只列智能体课堂，不上报")
+parser.add_argument("--agent-duration", type=int, default=0,
+                    help="每个智能体课堂补报的学习时长（秒），默认 0 不补")
+parser.add_argument("--agent-duration-chunk", type=int, default=5,
+                    help="单次时长上报秒数，默认 5（前端口径）")
+parser.add_argument("--agent-delay", type=float, default=0.35,
+                    help="逐页上报间隔（秒），默认 0.35")
+parser.add_argument("--agent-concurrency", type=int, default=1,
+                    help="并发上报页数，默认 1")
+parser.add_argument("--agent-force", action="store_true",
+                    help="已学过的页也重新上报")
+parser.add_argument("--agent-relogin", action="store_true",
+                    help="忽略本地缓存的 polymas Cookie，强制重新 SSO")
+
+parser.add_argument("--cheat", action="store_true",
+                    help="欺骗式刷课：不真实播放，直接伪造学时/页标记")
+parser.add_argument("--cheat-ratio", type=float, default=1.0,
+                    help="目标学时倍数（默认 1.0=视频总长；实测服务端上限 5 倍）")
+parser.add_argument("--cheat-chunk", type=int, default=600,
+                    help="单次上报增量秒数，默认 600（实测 >1200 会被静默丢弃）")
+parser.add_argument("--cheat-delay", type=float, default=0.4,
+                    help="两次上报间隔秒数，默认 0.4")
+
 args = parser.parse_args()
 
 course = args.course
@@ -212,9 +242,17 @@ with open(getRealPath("meta.json"), "r") as f:
     except Exception:
         print("*Failed to check update\n")
 
+# ---- 智能体课程(cloudapi.polymas.com)参数 ----
+agent_cookie = args.agent_cookie or (config.get("agent_course") or {}).get("cookie", "") or os.environ.get("ZHS_AGENT_COOKIE", "")
+if not agent_cookie and os.path.isfile(getRealPath("agent_cookie.txt")):
+    agent_cookie = "@agent_cookie.txt"
+
 # create an instance, now we are talking... or fucking
 fucker = Fucker(proxies=proxies, speed=args.speed, end_thre=args.threshold, limit=args.limit,
-                pushplus_token=pushplus_token, bark_token=bark_token, tree_view=tree_view, progressbar_view=progressbar_view, image_path=image_path)
+                pushplus_token=pushplus_token, bark_token=bark_token, tree_view=tree_view, progressbar_view=progressbar_view, image_path=image_path,
+                agent_cookie=agent_cookie, agent_duration=args.agent_duration, agent_delay=args.agent_delay,
+                agent_concurrency=args.agent_concurrency, agent_force=args.agent_force,
+                agent_duration_chunk=args.agent_duration_chunk)
 
 cookies_path = getRealPath("./cookies.json")
 cookies_loaded = False
@@ -267,6 +305,38 @@ if not cookies_loaded:
     except Exception as e:
         print(e)
         done("*登录失败", 1)
+
+# ---- 智能体课程：登录态可用后执行 ----
+if args.agent or args.agent_all:
+    try:
+        if agent_cookie:
+            fucker.setAgentCookie(agent_cookie)
+            auth_src = "explicit-cookie"
+        else:
+            auth_src = fucker.ensureAgentAuth(refresh=args.agent_relogin)
+        print(f"*agent auth via {auth_src}, account {fucker.agentAccountKey()}\n", flush=True)
+    except Exception as e:
+        done(f"*智能体课程登录态不可用: {e}（可用 --agent-cookie \"@agent_cookie.txt\" 兜底）", 1)
+    for agent_course_id in (args.agent or []):
+        try:
+            if args.agent_list:
+                classes = fucker.getAgentClassList(agent_course_id)
+                print(f"course {agent_course_id}: {len(classes)} agent classes", flush=True)
+                for i, c in enumerate(classes, start=1):
+                    print(f"  {i:>3}. {c.get('className')}  classId={c.get('classId')} "
+                          f"bizId={c.get('bizId')}  progress={c.get('learningProgress')}", flush=True)
+            else:
+                fucker.fuckAgentCourse(agent_course_id)
+        except Exception as e:
+            logger.exception(e)
+            print(f"Error when fucking agent course {agent_course_id}:\n{e}", flush=True)
+    if args.agent_all:
+        try:
+            fucker.fuckAgentAll()
+        except Exception as e:
+            logger.exception(e)
+            print(f"Error when fucking all agent courses:\n{e}", flush=True)
+    done("*智能体课程处理完成")
 
 # you can add cookies manually by setting cookies property of a Fucker instance
 # notice that cookies of zhihuishu.com expires if you login again in somewhere else
@@ -438,7 +508,15 @@ for c in course.copy():
                 pass
     else:
         try:
-            fucker.fuckCourse(course_id=c)
+            if args.cheat:
+                if re.match(r".*[a-zA-Z].*", str(c)):
+                    fucker.cheatZhidaoCourse(str(c), ratio=args.cheat_ratio,
+                                             chunk=args.cheat_chunk, delay=args.cheat_delay)
+                else:
+                    fucker.cheatHikeCourse(str(c), ratio=args.cheat_ratio,
+                                           chunk=args.cheat_chunk, delay=args.cheat_delay)
+            else:
+                fucker.fuckCourse(course_id=c)
             course.remove(c)
         except Exception as e:
             logger.exception(e)

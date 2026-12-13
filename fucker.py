@@ -1,6 +1,7 @@
 from zd_utils import Cipher, getEv, WatchPoint, HOME_KEY, VIDEO_KEY, QA_KEY, AI_KEY, EXAM_KEY
 from utils import progressBar, HMS, wipeLine, list_to_cookie_jar, getRealPath
 from urllib.parse import unquote_plus as unquote
+from urllib.parse import quote
 from requests.adapters import HTTPAdapter, Retry
 from requests.cookies import RequestsCookieJar
 from requests.utils import cookiejar_from_dict
@@ -9,6 +10,7 @@ from random import randint, random, uniform, sample
 from random import choice as random_choice
 from datetime import datetime
 from functools import partial
+from contextlib import suppress
 from threading import Thread
 from getpass import getpass
 from ObjDict import ObjDict
@@ -68,7 +70,13 @@ class Fucker:
                  bark_token: str = '',
                  tree_view:bool = True,
                  progressbar_view:bool = True,
-                 image_path:str = ""):
+                 image_path:str = "",
+                 agent_cookie: str = "",
+                 agent_duration: int = 0,
+                 agent_delay: float = 0.35,
+                 agent_concurrency: int = 1,
+                 agent_force: bool = False,
+                 agent_duration_chunk: int = 5):
         """
         ### Fucker Class
         * `cookies`: dict, optional, cookies to use for the session
@@ -125,6 +133,20 @@ class Fucker:
         self.verify_progress = True
         self.stats = {}                            # 当前课程的平台确认统计，见 resetStats()
         self.resetStats()
+
+        # ---- 智能体课程（cloudapi.polymas.com）----
+        self.agent_cookie = ""        # 原始 Cookie 头
+        self.agent_ticket = ""        # polymas SSO 票据
+        self.agent_duration = max(int(agent_duration or 0), 0)
+        self.agent_delay = max(float(agent_delay or 0), 0.0)
+        self.agent_concurrency = max(int(agent_concurrency or 1), 1)
+        self.agent_force = bool(agent_force)
+        self.agent_duration_chunk = max(int(agent_duration_chunk or 5), 5)
+        self.agent_session = requests.Session()
+        self.agent_session.mount('http://', HTTPAdapter(max_retries=retry))
+        self.agent_session.mount('https://', HTTPAdapter(max_retries=retry))
+        if agent_cookie:
+            self.setAgentCookie(agent_cookie)
 
     @property # cannot directly manipulate _cookies property, we need to parse uuid from cookies
     def cookies(self) -> RequestsCookieJar:
@@ -1215,6 +1237,847 @@ class Fucker:
             logger.warning(f"回读平台进度失败 videoId={video_id}: {e}")
         self.markVideoVerified(video_id, done)
         return done
+
+
+# following are methods for polymas agent course (智能体课程)
+#
+# 智慧树新上的「智能体课程」/「智能体课堂」是 polymas 那一套，跟 hike 的 stuStudy/saveStuStudyRecord 完全无关：
+#   * 进度 = PPT 页被标记已学的比例（getLearnProgress 回读每页 isLearn）
+#   * 每页讲稿播完 -> POST /student-course/agentClassStudent/savePptPageStudent {isLearn:1}
+#   * 学习时长   -> POST /ai-tools/ai/teach/add/log {statisticType: COURSE_VIDEO, value: 5, ext}
+# 也就是说进度跟真实播放时长无关，逐页标记即可 100%，服务器上不用跑浏览器、不用放视频。
+#
+# 鉴权走 cloudapi.polymas.com 的登录态：
+#   cookie: cloudapi-token / AI-POLY-UINFO / CLOUDAPI-USER-INFO
+#   header: Authorization(=cloudapi-token) / Zhsuid(=AI-POLY-UINFO.userNid)
+# 浏览器里登录后把整条 Cookie 头丢给 setAgentCookie() 即可（支持 "@文件路径"）。
+    AGENT_BASE = "https://cloudapi.polymas.com"
+    AGENT_ORIGIN = "https://hike-teaching-center.polymas.com"
+    AGENT_STAT_TEACH = "COURSE_TEACH"
+    AGENT_STAT_VIDEO = "COURSE_VIDEO"
+    AGENT_STAT_QA = "COURSE_QA"
+
+    def setAgentCookie(self, raw: str, ticket: str = ""):
+        """
+        ### 设置智能体课程(cloudapi.polymas.com)的登录态
+        * `raw`: 浏览器 DevTools 里复制的整条 Cookie 头，或 `"@path/to/cookie.txt"`
+        * `ticket`: 可选，polymas SSO 票据（走扫码登录 SSO 时会有）
+        """
+        raw = (raw or "").strip()
+        if raw.startswith("@"):
+            path = getRealPath(raw[1:])
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+        if raw.lower().startswith("cookie:"):
+            raw = raw.split(":", 1)[1].strip()
+        if not raw:
+            if not ticket:
+                raise ValueError("agent cookie is empty")
+            self.agent_cookie = ""
+            self.agent_ticket = ticket
+            self.agent_headers = {
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Content-Type": "application/json; charset=utf-8",
+                "Origin": self.AGENT_ORIGIN,
+                "Referer": self.AGENT_ORIGIN + "/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "ticket": ticket,
+            }
+            logger.debug("agent auth set by ticket only")
+            return self.agent_headers
+        self.agent_cookie = raw
+
+        cookies = {}
+        for part in raw.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            cookies[k.strip()] = v.strip()
+
+        # cloudapi-token 就是 Authorization
+        token = cookies.get("cloudapi-token") or cookies.get("ai-poly")
+        nid = ""
+        for key in ("AI-POLY-UINFO", "CLOUDAPI-USER-INFO", "aic-zhs-u"):
+            if key in cookies:
+                with suppress(Exception):
+                    nid = re.search(r'"?(?:userNid|nid|userId)"?\s*:\s*"?(\d+)',
+                                    unquote(cookies[key])).group(1)
+                if nid:
+                    break
+        self.agent_headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Content-Type": "application/json; charset=utf-8",
+            "Origin": self.AGENT_ORIGIN,
+            "Referer": self.AGENT_ORIGIN + "/",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Cookie": raw,
+        }
+        if token:
+            self.agent_headers["Authorization"] = token
+        if nid:
+            self.agent_headers["Zhsuid"] = nid
+        if ticket:
+            self.agent_ticket = ticket
+            self.agent_headers["ticket"] = ticket
+        logger.debug(f"agent cookie set, token: {bool(token)}, zhsuid: {nid}")
+        return self.agent_headers
+
+    def _agentQuery(self, path: str, params: dict = None, body: dict = None,
+                    method: str = "GET", ok_code: int = 200):
+        """### 通用 polymas 接口请求，`ok_code=None` 表示不校验 code"""
+        if not self.agent_cookie and not self.agent_ticket:
+            raise Exception("Agent course 登录态未设置，先 setAgentCookie() 或 ensureAgentAuth()")
+        url = self.AGENT_BASE + path
+        headers = getattr(self, "agent_headers", None) or self.setAgentCookie(self.agent_cookie)
+        if self.agent_ticket:
+            headers = dict(headers, ticket=self.agent_ticket)
+        method = method.upper()
+        logger.debug(f"AGENT {method} {url}\nparams: {params}\nbody: {json.dumps(body, ensure_ascii=False) if body else None}")
+        if method == "GET":
+            r = self.agent_session.get(url, params=params or {}, headers=headers,
+                                       proxies=self.proxies, timeout=20)
+        else:
+            r = self.agent_session.post(url, data=json.dumps(body or {}), headers=headers,
+                                        proxies=self.proxies, timeout=20)
+        try:
+            ret = ObjDict(r.json(), default=None)
+        except Exception:
+            raise Exception(f"AGENT {method} {path} 非 JSON 响应: HTTP {r.status_code} {r.text[:200]}")
+        code = ret.code
+        logger.debug(f"AGENT resp: {json.dumps(ret, ensure_ascii=False)[:800]}")
+        if ok_code is not None and int(code or 0) != ok_code:
+            raise Exception(f"AGENT {method} {path} 失败: code={code} msg={ret.msg} traceId={ret.traceId}")
+        return ret
+
+    # ---- 登录态：扫码登录后 SSO / 本地缓存（支持多账号） ----
+    AGENT_CACHE_FILE = "agent_cookies.json"
+
+    def agentAccountKey(self) -> str:
+        """### 用智慧树登录后拿到的 uuid 作为账号键，多账号各存各的 polymas Cookie"""
+        return str(self.uuid or "default")
+
+    @staticmethod
+    def _jarToAgentCookie(jar) -> str:
+        """### 从 requests 的 cookie jar 里挑出 polymas 的字段拼成 Cookie 头"""
+        keep, names = [], set()
+        for c in jar or []:
+            domain = (c.domain or "").lower()
+            if "polymas" in domain or c.name in ("cloudapi-token", "ai-poly", "jt-cas",
+                                                 "AI-POLY-UINFO", "CLOUDAPI-USER-INFO"):
+                if c.name in names:
+                    continue
+                names.add(c.name)
+                keep.append(f"{c.name}={c.value}")
+        return "; ".join(keep)
+
+    def loadAgentCookieCache(self) -> dict:
+        path = getRealPath(self.AGENT_CACHE_FILE)
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def saveAgentCookieCache(self, cache: dict):
+        path = getRealPath(self.AGENT_CACHE_FILE)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, ensure_ascii=False)
+
+    def verifyAgentAuth(self) -> bool:
+        """### 用 getIdentity 验一下 polymas 登录态还活着没"""
+        try:
+            ret = self._agentQuery("/oauth/token/getIdentity", ok_code=None)
+            return int(ret.code or 0) == 200
+        except Exception as e:
+            logger.debug(f"verifyAgentAuth failed: {e}")
+            return False
+
+    @staticmethod
+    def _extractTicket(url: str) -> str:
+        """### 从回跳 URL 里抠 ?ticket="""
+        if not url:
+            return ""
+        try:
+            q = parse_qsl(urlsplit(url).query)
+        except Exception:
+            return ""
+        vals = [v for k, v in q if k == "ticket"]
+        return vals[-1] if vals else ""
+
+    def trySsoAgentLogin(self):
+        """
+        ### 用当前智慧树登录态换 polymas 的 ticket（顺带拿 cookie）
+        链路是从 polymas 前端 bundle 里挖出来的：
+            passport.zhihuishu.com/login?service=<polymas 地址>  → 已登录则 302 回 polymas 并带 ?ticket=
+            之后请求 cloudapi.polymas.com 都要带 ticket / Authorization / route 头
+        成功返回 {"cookie": ..., "ticket": ...}，失败返回 None
+        """
+        if not self._cookies:
+            return None
+        targets = [
+            "https://platform.polymas.com/",
+            "https://hike-teaching-center.polymas.com/",
+        ]
+        sess = requests.Session()
+        sess.mount('https://', HTTPAdapter(max_retries=Retry(total=2, backoff_factor=0.2)))
+        sess.cookies = self.cookies.copy()
+        sess.headers.update({k: v for k, v in self.headers.items()
+                             if k not in ("Accept-Encoding", "Content-Type")})
+        for target in targets:
+            login_url = "https://passport.zhihuishu.com/login?service=" + quote(target, safe="")
+            ticket = ""
+            try:
+                r = sess.get(login_url, proxies=self.proxies, timeout=20, allow_redirects=True)
+                logger.debug(f"agent sso passport -> {r.status_code} {r.url}")
+                ticket = self._extractTicket(r.url)
+                if not ticket:
+                    for h in r.history:
+                        ticket = self._extractTicket(h.headers.get("Location", ""))
+                        if ticket:
+                            break
+            except Exception as e:
+                logger.debug(f"agent sso passport failed: {e}")
+            if not ticket:
+                logger.debug(f"agent sso: no ticket for target {target}")
+                continue
+            logger.info(f"agent SSO ticket got ({len(ticket)} chars)")
+            headers = {
+                "Accept": "application/json, text/plain, */*",
+                "ticket": ticket,
+                "route": "/",
+                "Origin": self.AGENT_ORIGIN,
+                "Referer": self.AGENT_ORIGIN + "/",
+                "User-Agent": self.agent_headers.get("User-Agent", "") if hasattr(self, "agent_headers") else "",
+            }
+            for path in ("/oauth/token/getIdentity", "/student-course/student/exists"):
+                try:
+                    rr = sess.get(self.AGENT_BASE + path, headers=headers, proxies=self.proxies,
+                                  timeout=20, allow_redirects=True)
+                    logger.debug(f"agent sso {path} -> {rr.status_code} {str(rr.text)[:200]}")
+                except Exception as e:
+                    logger.debug(f"agent sso {path} failed: {e}")
+            raw = self._jarToAgentCookie(sess.cookies)
+            logger.debug(f"agent sso cookies: {raw[:200]}")
+            try:
+                self.setAgentCookie(raw, ticket)
+            except Exception as e:
+                logger.debug(f"setAgentCookie from sso failed: {e}")
+                continue
+            if self.verifyAgentAuth():
+                logger.info("agent SSO login ok")
+                return {"cookie": raw, "ticket": ticket}
+            logger.debug("agent sso 拿到了 ticket/cookie，但 getIdentity 没过")
+        return None
+
+    def ensureAgentAuth(self, refresh: bool = False) -> str:
+        """
+        ### 保证有可用的 polymas 登录态
+        优先级：本地缓存(按账号 uuid) -> 扫码登录后 SSO
+        返回来源标记：`cache` / `sso`
+        """
+        key = self.agentAccountKey()
+        cache = self.loadAgentCookieCache()
+        entry = cache.get(key)
+        if not refresh and entry:
+            if isinstance(entry, dict):
+                cookie, ticket = entry.get("cookie", ""), entry.get("ticket", "")
+            else:
+                cookie, ticket = str(entry), ""
+            if cookie or ticket:
+                with suppress(Exception):
+                    self.setAgentCookie(cookie, ticket)
+                    if self.verifyAgentAuth():
+                        logger.info(f"agent cookie cache hit: {key}")
+                        return "cache"
+                logger.info(f"agent cookie cache expired: {key}")
+        got = self.trySsoAgentLogin()
+        if got:
+            cache = self.loadAgentCookieCache()
+            cache[key] = {"cookie": got.get("cookie", ""), "ticket": got.get("ticket", ""),
+                          "ts": int(time.time())}
+            self.saveAgentCookieCache(cache)
+            logger.info(f"agent auth cached for {key}")
+            return "sso"
+        raise Exception("拿不到 polymas 登录态：该账号可能没开通智能体课程，或 SSO 失败；"
+                        "可在浏览器登录后导出 Cookie 用 --agent-cookie 顶一次")
+
+    # ---- 接口封装 ----
+    def getAgentTerm(self):
+        """### 当前学期"""
+        return self._agentQuery("/teacher-course/term/getCurrentTerm").data
+
+    def getAgentClassList(self, course_id: str, term=None, page_size: int = 50):
+        """
+        ### 某门课程下学生可见的智能体课堂（班级/合集）
+        前端原始请求体（index-B5EL-hAS.js）：
+            {keyword, courseId, isMastLearn, learningProgress:"all",
+             bizSource:"POLYMAS", bizTag:"agent_teaching",
+             pageNo, pageSize, sortType:"PUBLISH_TIME", sortOrder:"DESC", term}
+        返回 item 结构：{bizId, term, classVO:{classId, className, learningProgress, classCompletionPercent}}
+        """
+        classes = []
+        page_no = 1
+        while True:
+            body = {
+                "keyword": "",
+                "courseId": str(course_id),
+                "isMastLearn": "",
+                "learningProgress": "all",
+                "bizSource": "POLYMAS",
+                "bizTag": "agent_teaching",
+                "pageNo": page_no,
+                "pageSize": page_size,
+                "sortType": "PUBLISH_TIME",
+                "sortOrder": "DESC",
+            }
+            if term not in (None, ""):
+                body["term"] = term
+            ret = self._agentQuery("/student-course/agentClassStudent/classAndCollection",
+                                   body=body, method="POST", ok_code=None)
+            if int(ret.code or 0) != 200:
+                raise Exception(f"classAndCollection 失败: code={ret.code} msg={ret.msg} "
+                                f"traceId={ret.traceId}（多半是 polymas Cookie 失效）")
+            data = ret.data or {}
+            items = data.get("list") or data.get("records") or []
+            classes.extend(self._parseAgentClasses(data))
+            total = data.get("totalCount") or data.get("total")
+            if not items or len(items) < page_size:
+                break
+            if total and len(classes) >= int(total):
+                break
+            page_no += 1
+        return classes
+
+    @staticmethod
+    def _parseAgentClasses(data) -> list:
+        """### 把 classAndCollection 的返回解析成 [{classId, bizId, className, ...}]"""
+        items = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = data.get("list") or data.get("records") or []
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            vo = it.get("classVO") or it.get("collectionVO") or it
+            class_id = vo.get("classId") or it.get("classId") or vo.get("collectionId")
+            if not class_id:
+                continue
+            out.append({
+                "classId": str(class_id),
+                "bizId": str(it.get("bizId") or vo.get("bizId") or ""),
+                "className": vo.get("className") or vo.get("collectionName") or it.get("className") or "",
+                "learningProgress": vo.get("learningProgress", it.get("learningProgress")),
+                "classCompletionPercent": vo.get("classCompletionPercent", it.get("classCompletionPercent")),
+                "term": it.get("term") or vo.get("term") or "",
+                "raw": it,
+            })
+        if not out:
+            # 结构不认识时退回递归扫描
+            for vo in Fucker._walkAgentClasses(data):
+                out.append({"classId": str(vo.get("classId")),
+                            "bizId": str(vo.get("bizId") or ""),
+                            "className": vo.get("className") or "",
+                            "learningProgress": vo.get("learningProgress"),
+                            "classCompletionPercent": vo.get("classCompletionPercent"),
+                            "term": vo.get("term") or "", "raw": vo})
+        return out
+
+    def getAgentClassDetail(self, agent_class_id: str, biz_id: str = "", term=None):
+        """### 课堂详情（含 pptPageList / learningProgress / classCompletionPercent）"""
+        body = {
+            "bizId": biz_id or "",
+            "agentClassId": str(agent_class_id),
+            "term": term if term not in (None, "") else "",
+            "bizSource": "POLYMAS",
+            "bizTag": "agent_teaching",
+        }
+        ret = self._agentQuery("/student-course/agentClassStudent/getClassDetail",
+                               body=body, method="POST", ok_code=None)
+        return ret.data or {}
+
+    def getAgentPages(self, agent_class_id: str, biz_id: str = "", course_id: str = "", term=None):
+        """### 取课堂的页面列表，返回 [{'pageId': ..., 'fileType': ...}, ...]"""
+        pages = []
+        errors = []
+        # 1) 详情里通常就带页列表
+        try:
+            ret = self._agentQuery("/student-course/agentClassStudent/getClassDetail",
+                                   body={"bizId": biz_id or "", "agentClassId": str(agent_class_id),
+                                         "term": term if term not in (None, "") else "",
+                                         "bizSource": "POLYMAS", "bizTag": "agent_teaching"},
+                                   method="POST", ok_code=None)
+            if int(ret.code or 0) not in (200, 0):
+                raise Exception(f"getClassDetail: code={ret.code} msg={ret.msg}")
+            pages = self._walkAgentPages(ret.data)
+        except Exception as e:
+            errors.append(e)
+            logger.debug(f"getClassDetail failed: {e}")
+        # 2) 学生端讲稿分页
+        if not pages:
+            try:
+                ret = self._agentQuery("/ai-tools/agentClass/studentQueryAgentClassPptPageByClassId",
+                                       params={"classId": str(agent_class_id), "bizId": biz_id or ""},
+                                       ok_code=None)
+                if int(ret.code or 0) not in (200, 0):
+                    raise Exception(f"studentQueryAgentClassPptPageByClassId: code={ret.code} msg={ret.msg}")
+                pages = self._walkAgentPages(ret.data)
+            except Exception as e:
+                errors.append(e)
+                logger.debug(f"studentQueryAgentClassPptPageByClassId failed: {e}")
+        # 3) 学生端课堂详情
+        if not pages and course_id:
+            try:
+                ret = self._agentQuery("/student-course/agentClassStudent/studentDoGetClassDetail",
+                                       params={"classId": str(agent_class_id),
+                                               "courseId": str(course_id),
+                                               "bizId": biz_id or ""}, ok_code=None)
+                if int(ret.code or 0) not in (200, 0):
+                    raise Exception(f"studentDoGetClassDetail: code={ret.code} msg={ret.msg}")
+                pages = self._walkAgentPages(ret.data)
+            except Exception as e:
+                errors.append(e)
+                logger.debug(f"studentDoGetClassDetail failed: {e}")
+        if not pages and errors:
+            # 把真正的失败原因抛出去（比如 401 登录态失效），而不是含糊的“没有页面”
+            raise errors[0]
+        return pages
+
+    def enterAgentClass(self, agent_class_id: str, biz_id: str = ""):
+        """### 进入课堂，建立学习记录"""
+        return self._agentQuery("/student-course/agentClassStudent/enterAgentClass",
+                                body={"agentClassId": str(agent_class_id), "bizId": biz_id or ""},
+                                method="POST", ok_code=None).data
+
+    def saveAgentPage(self, agent_class_id: str, biz_id: str, page_id: str, is_learn: int = 1,
+                      ok_code: int = None, course_id: str = ""):
+        """### 标记某一页已学（进度就是这么来的）
+        * `ok_code`: 默认 None 只记日志；传 200 时失败会抛异常（fuckAgentClass 用这个，避免假成功）
+        * `course_id`: 实测必填，缺了服务端返回 500「操作失败」（2026-12 验证）
+        """
+        body = {"agentClassId": str(agent_class_id), "bizId": biz_id or "",
+                "pageId": str(page_id), "isLearn": is_learn}
+        if course_id:
+            body["courseId"] = str(course_id)
+        ret = self._agentQuery("/student-course/agentClassStudent/savePptPageStudent",
+                               body=body, method="POST", ok_code=None)
+        if ok_code is not None and int(ret.code or 0) != ok_code:
+            raise Exception(f"savePptPageStudent 失败: code={ret.code} msg={ret.msg} pageId={page_id}")
+        return ret.data
+
+    def getAgentProgress(self, agent_class_id: str, biz_id: str = ""):
+        """### 回读进度，返回已学 pageId 集合"""
+        data = self._agentQuery("/student-course/agentClassStudent/getLearnProgress",
+                                params={"agentClassId": str(agent_class_id), "bizId": biz_id or ""}).data
+        learned = set()
+        for page in self._walkAgentPages(data):
+            if str(page.get("isLearn")) == "1":
+                learned.add(str(page.get("pageId")))
+        return learned
+
+    def reportAgentStudyTime(self, class_id: str, biz_id: str, value: int = 5,
+                             stat_type: str = AGENT_STAT_VIDEO):
+        """### 上报学习时长（服务端一次最多认 5 秒）"""
+        now = int(time.time() * 1000)
+        body = {
+            "classId": str(class_id),
+            "bizId": biz_id or "",
+            "statisticType": stat_type,
+            "value": int(value),
+            "ext": json.dumps({"startTime": now - int(value) * 1000, "endTime": now}),
+        }
+        return self._agentQuery("/ai-tools/ai/teach/add/log", body=body, method="POST", ok_code=None).data
+
+    # ---- 解析工具 ----
+    @staticmethod
+    def _walkAgentPages(node, out=None, depth=0):
+        """### 递归捞出带 pageId 的页面对象"""
+        out = out if out is not None else []
+        if depth > 12 or node is None:
+            return out
+        if isinstance(node, dict):
+            if node.get("pageId") and not any(str(p.get("pageId")) == str(node["pageId"]) for p in out):
+                out.append(node)
+            for v in node.values():
+                Fucker._walkAgentPages(v, out, depth + 1)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                Fucker._walkAgentPages(v, out, depth + 1)
+        return out
+
+    @staticmethod
+    def _walkAgentClasses(node, out=None, depth=0):
+        """### 递归捞出带 classId 的课堂对象"""
+        out = out if out is not None else []
+        if depth > 12 or node is None:
+            return out
+        if isinstance(node, dict):
+            cid = node.get("classId")
+            if cid and any(k in node for k in ("className", "classDesc", "classType", "pptCover",
+                                               "classCover", "learningProgress", "duration", "voiceGenStatus")):
+                if not any(str(c.get("classId")) == str(cid) for c in out):
+                    out.append(node)
+            for v in node.values():
+                Fucker._walkAgentClasses(v, out, depth + 1)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                Fucker._walkAgentClasses(v, out, depth + 1)
+        return out
+
+    # ---- 主流程 ----
+    def fuckAgentClass(self, course_id: str, agent_class_id: str, biz_id: str = "",
+                       term=None, class_name: str = ""):
+        """### 刷一个智能体课堂：逐页标记已学 + 可选补时长"""
+        begin_time = time.time()
+        biz_id = biz_id or str(course_id)
+        name = class_name or str(agent_class_id)
+        logger.info(f"Fucking agent class {agent_class_id} of course {course_id} (bizId: {biz_id})")
+        self.context[course_id] = self.context[course_id] or ObjDict({"root": None, "fucked_time": 0}, default={})
+        if "fucked_time" not in self.context[course_id]:
+            self.context[course_id].fucked_time = 0
+
+        pages = self.getAgentPages(agent_class_id, biz_id, course_id, term)
+        if not pages:
+            raise Exception(f"Agent class {name} has no pages (课堂还没生成完？)")
+
+        all_ids = [str(p.get("pageId")) for p in pages]
+        learned = set()
+        with suppress(Exception):
+            learned = self.getAgentProgress(agent_class_id, biz_id)
+        if self.agent_force:
+            logger.info("agent force mode: 已学页面也会重新上报")
+            learned = set()
+        todo = [pid for pid in all_ids if pid not in learned]
+        skipped = len(all_ids) - len(todo)
+        logger.info(f"agent class {name}: {len(all_ids)} pages, learned {len(learned)}, todo {len(todo)}")
+
+        with suppress(Exception):
+            self.enterAgentClass(agent_class_id, biz_id)
+
+        done = failed = 0
+
+        def mark(page_id: str) -> bool:
+            try:
+                self.saveAgentPage(agent_class_id, biz_id, page_id, 1, ok_code=200, course_id=course_id)
+                return True
+            except Exception as e:
+                logger.error(f"save page {page_id} failed: {e}")
+                return False
+
+        if todo and self.agent_concurrency > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            logger.info(f"agent class {name}: 并发 {self.agent_concurrency} 线程上报 {len(todo)} 页")
+            with ThreadPoolExecutor(max_workers=self.agent_concurrency) as pool:
+                futures = [pool.submit(mark, pid) for pid in todo]
+                for i, fut in enumerate(as_completed(futures), start=1):
+                    done += 1 if fut.result() else 0
+                    failed += 0 if fut.result() else 1
+                    self.context[course_id].fucked_time += 1
+                    if self.agent_delay:
+                        time.sleep(self.agent_delay)
+                    progressBar(i, len(todo), prefix=f"agent {name[:16]}", suffix="done",
+                                progressbar_view=self.progressbar_view)
+        else:
+            for i, page_id in enumerate(todo, start=1):
+                if mark(page_id):
+                    done += 1
+                else:
+                    failed += 1
+                time.sleep(self.agent_delay)
+                self.context[course_id].fucked_time += 1
+                progressBar(i, len(todo), prefix=f"agent {name[:16]}", suffix="done",
+                            progressbar_view=self.progressbar_view)
+                if i % 20 == 0:
+                    self._checkTimeLimit(course_id)
+
+        # 学习时长（服务端惯例是一次 5 秒，想一次性多报可以调 --agent-duration-chunk 试）
+        if self.agent_duration > 0:
+            chunk = max(int(self.agent_duration_chunk or 5), 5)
+            reported = 0
+            remaining = self.agent_duration
+            logger.info(f"agent class {name}: report study time {self.agent_duration}s (chunk {chunk}s)")
+            while remaining > 0:
+                value = min(chunk, remaining)
+                try:
+                    self.reportAgentStudyTime(agent_class_id, biz_id, value, self.AGENT_STAT_VIDEO)
+                except Exception as e:
+                    if chunk > 5:
+                        chunk = max(5, chunk // 10)
+                        logger.warning(f"duration chunk {value}s rejected ({e}), retry with {chunk}s")
+                        continue
+                    logger.error(f"report study time failed, stop: {e}")
+                    break
+                reported += value
+                remaining -= value
+                self.context[course_id].fucked_time += 1
+                time.sleep(0.3)
+                progressBar(reported, self.agent_duration, prefix="agent duration", suffix="reported",
+                            progressbar_view=self.progressbar_view)
+
+        # 回读
+        percent = None
+        with suppress(Exception):
+            learned2 = self.getAgentProgress(agent_class_id, biz_id)
+            percent = int(len(learned2) * 100 / max(1, len(all_ids)))
+        logger.info(f"agent class {name} done: +{done} skip {skipped} fail {failed}, "
+                    f"progress {percent}%, cost {time.time() - begin_time:.2f}s")
+        return {"name": name, "pages": len(all_ids), "done": done, "skipped": skipped,
+                "failed": failed, "progress": percent}
+
+    def probeAgentBackend(self, agent_class_id: str, biz_id: str = "", course_id: str = "", term=None):
+        """
+        ### 探测后端对“伪造进度”的校验强度
+        依次发：读进度 -> 假 pageId 上报 -> enterAgentClass -> 一次 3600 秒时长 -> 再读进度
+        每一项都记录 code/msg，用来判断服务端到底查不查 pageId、时长能不能一次性灌
+        """
+        report = {}
+        prefix = self.AGENT_BASE
+
+        def record(name, method, path, params=None, body=None):
+            try:
+                ret = self._agentQuery(path, params=params, body=body, method=method, ok_code=None)
+                report[name] = {"code": ret.code, "msg": ret.msg,
+                                "data": json.dumps(ret.data, ensure_ascii=False)[:600]}
+            except Exception as e:
+                report[name] = {"error": str(e)}
+            return report[name]
+
+        record("getLearnProgress", "GET",
+               "/student-course/agentClassStudent/getLearnProgress",
+               params={"agentClassId": str(agent_class_id), "bizId": biz_id or ""})
+        record("bogus_pageId", "POST", "/student-course/agentClassStudent/savePptPageStudent",
+               body={"agentClassId": str(agent_class_id), "bizId": biz_id or "",
+                     "pageId": "__probe_invalid_page__", "isLearn": 1})
+        record("enterAgentClass", "POST", "/student-course/agentClassStudent/enterAgentClass",
+               body={"agentClassId": str(agent_class_id), "bizId": biz_id or ""})
+        record("add_log_3600", "POST", "/ai-tools/ai/teach/add/log",
+               body={"classId": str(agent_class_id), "bizId": biz_id or "",
+                     "statisticType": self.AGENT_STAT_VIDEO, "value": 3600,
+                     "ext": json.dumps({"startTime": int(time.time() * 1000) - 3600000,
+                                        "endTime": int(time.time() * 1000)})})
+        pages = []
+        with suppress(Exception):
+            pages = self.getAgentPages(agent_class_id, biz_id, course_id, term)
+        report["pages"] = len(pages)
+        report["base"] = prefix
+        return report
+
+    def fuckAgentCourse(self, course_id: str, term=None):
+        """### 刷一整门智能体课程（遍历所有课堂）"""
+        tprint = print if self.tree_view else lambda *a, **k: None
+        begin_time = time.time()
+        term = term if term not in (None, "") else None
+        if term is None:
+            with suppress(Exception):
+                term = self.getAgentTerm()
+        classes = self.getAgentClassList(course_id, term)
+        if not classes:
+            raise Exception(f"No agent class found in course {course_id} "
+                            f"(检查 cookie 是否有效 / courseId 是否为智能体课程)")
+        logger.info(f"Fucking agent course {course_id} (total classes: {len(classes)})")
+        tprint(f"Fucking agent course {course_id} (total classes: {len(classes)})")
+        for cls in classes:
+            class_id = str(cls.get("classId"))
+            biz_id = str(cls.get("bizId") or cls.get("collectionId") or course_id)
+            name = cls.get("className") or cls.get("classDesc") or class_id
+            study_pct = cls.get("learningProgress")
+            pct_text = ""
+            if isinstance(study_pct, (int, float)):
+                pct = study_pct * 100 if study_pct <= 1 else study_pct
+                pct_text = f"  [{round(pct)}%]"
+            tprint(f"{self.prefix}__{name}"[:80] + pct_text)
+            try:
+                ret = self.fuckAgentClass(course_id, class_id, biz_id, term, name)
+                if ret.get("failed"):
+                    tprint(f"{self.prefix}  ##{ret['failed']} pages failed")
+            except TimeLimitExceeded as e:
+                tprint(f"{self.prefix}  ##Time limit exceeded: {e}")
+                break
+            except Exception as e:
+                logger.exception(e)
+                tprint(f"{self.prefix}  ##Failed: {e}"[:80])
+        logger.info(f"Fucked agent course {course_id}, cost {time.time() - begin_time:.2f}s")
+        wipeLine()
+        tprint(f"{self.prefix}__Fucked agent course {course_id}, cost {time.time() - begin_time:.2f}s\n")
+
+    def fuckAgentAll(self, term=None):
+        """### 刷当前账号下所有智能体课程（课程列表靠 queryStudentCourse 猜，拿不到就抛）"""
+        courses = self.getAgentCourseList()
+        if not courses:
+            raise Exception("拿不到智能体课程列表，请用 -ag <courseId> 指定（courseId 在 agent-course-full/<id> 里）")
+        tprint = print if self.tree_view else lambda *a, **k: None
+        for c in courses:
+            tprint(f"== {c.get('courseName')} ({c.get('courseId')})")
+            try:
+                self.fuckAgentCourse(str(c.get("courseId")), term)
+            except Exception as e:
+                logger.exception(e)
+                tprint(f"  ##Failed: {e}"[:100])
+
+    def getAgentCourseList(self):
+        """### 取当前账号的课程列表（best-effort；拿不到就返回空，让用户用 -ag 指定）"""
+        cached = getattr(self.courses, "agent", None)
+        if cached:
+            return cached
+        out = []
+        attempts = [
+            ("/student-course/student/index/queryStudentCourse", {"pageNo": 1, "pageSize": 100}),
+            ("/student-course/student/index/queryStudentCourse", {}),
+            ("/student-course/student/list", {"pageNo": 1, "pageSize": 100}),
+            ("/student-course/student/list", {}),
+        ]
+        for path, body in attempts:
+            try:
+                ret = self._agentQuery(path, body=body, method="POST", ok_code=None)
+            except Exception as e:
+                logger.debug(f"getAgentCourseList {path} failed: {e}")
+                continue
+            if int(ret.code or 0) != 200:
+                logger.debug(f"getAgentCourseList {path} code={ret.code} msg={ret.msg}")
+                continue
+            out = self._extractAgentCourses(ret.data)
+            if out:
+                break
+        self.courses.agent = out
+        return out
+
+    @staticmethod
+    def _extractAgentCourses(node, out=None, depth=0):
+        """### 递归捞出 {courseId, courseName}（不区分课程类型，后面按课堂列表判断是不是智能体课）"""
+        out = out if out is not None else []
+        if depth > 10 or node is None:
+            return out
+        if isinstance(node, dict):
+            cid = node.get("courseId") or node.get("scCourseId")
+            name = node.get("courseName") or node.get("name")
+            if cid and name and not any(str(c.get("courseId")) == str(cid) for c in out):
+                out.append({"courseId": str(cid), "courseName": str(name)})
+            for v in node.values():
+                Fucker._extractAgentCourses(v, out, depth + 1)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                Fucker._extractAgentCourses(v, out, depth + 1)
+        return out
+
+
+#######################################
+# 欺骗式刷课（cheat mode）
+# 实测到的服务端约束（2026-12 用真实账号验证）：
+#   * 共享课 saveDatabaseIntervalTimeV2 的 totalStudyTime 是「绝对位置」，可以超过 videoSec
+#   * 但单个视频累计上限 = 5 x videoSec，到顶后再报不再增长
+#   * 单次上报的增量超过 ~1200s 会被静默丢弃（返回仍 code=0），所以必须分片
+#   * 请求间隔没有限制，0.4~0.5s 连发都能落地
+#######################################
+    CHEAT_MAX_RATIO = 5.0      # 单视频累计上限倍数（实测）
+    CHEAT_MAX_CHUNK = 1200     # 单次上报最大增量（实测）
+
+    def cheatZhidaoVideo(self, RAC_id, video_id, ratio: float = 1.0, chunk: int = 600,
+                         delay: float = 0.4, ctx=None):
+        """### 把单个共享课视频的学时顶到 ratio x videoSec（上限 5 倍），并回读"""
+        import base64 as _b64
+        ctx = ctx or self.getZhidaoContext(RAC_id)
+        video = ctx.videos[video_id]
+        sec = int(float(video.videoSec or 0))
+        if sec <= 0:
+            return None
+        target = int(min(sec * min(ratio, self.CHEAT_MAX_RATIO), sec * self.CHEAT_MAX_RATIO))
+        chunk = max(60, min(int(chunk), self.CHEAT_MAX_CHUNK))
+        token = self.prelearningNote(RAC_id, video_id).studiedLessonDto.id
+        token = _b64.b64encode(str(token).encode()).decode()
+        cur = int(float(getattr(video, "studyTotalTime", 0) or 0))
+        sent = 0
+        while cur < target:
+            step = min(chunk, target - cur)
+            wp = WatchPoint()
+            wp.reset(cur)
+            wp.add(cur + step)
+            raw_ev = [
+                ctx.course.recruitId, video.lessonId, video.id, video.videoId, video.chapterId,
+                '0', step, cur + step,
+                f"{sec // 3600}:{(sec % 3600) // 60:02d}:{sec % 60:02d}", self.uuid + "zhs",
+            ]
+            data = {"ewssw": wp.get(), "sdsew": getEv(raw_ev), "zwsds": token,
+                    "courseId": ctx.chapters.courseId}
+            try:
+                self.zhidaoQuery(
+                    "https://studyservice-api.zhihuishu.com/gateway/t/v1/learning/saveDatabaseIntervalTimeV2",
+                    data=dict(data), ok_code=None, key=VIDEO_KEY)
+            except Exception as e:
+                logger.warning(f"cheat report failed video={video_id} at {cur}: {e}")
+                break
+            sent += step
+            cur += step
+            if delay:
+                time.sleep(delay)
+        # 回读
+        after = None
+        with suppress(Exception):
+            st = self.queryStudyInfo([video.lessonId], [video.id], ctx.course.recruitId)
+            state = (st.lv or {}).get(str(video.id)) or (st.lesson or {}).get(str(video.lessonId)) or {}
+            after = int(float(state.get("studyTotalTime", 0) or 0))
+        return {"video": str(video_id), "videoSec": sec, "target": target,
+                "sent": sent, "after": after}
+
+    def cheatZhidaoCourse(self, RAC_id, ratio: float = 1.0, chunk: int = 600, delay: float = 0.4):
+        """### 整门共享课：逐个视频把学时顶到 ratio 倍（跳过已达标的）"""
+        tprint = print if self.tree_view else lambda *a, **k: None
+        self.resetStats()
+        ctx = self.getZhidaoContext(RAC_id)
+        vids = list(ctx.videos.values())
+        self.setTotalVideos(len(vids))
+        results = []
+        for i, v in enumerate(vids, start=1):
+            r = self.cheatZhidaoVideo(RAC_id, v.videoId, ratio, chunk, delay, ctx=ctx)
+            if r:
+                results.append(r)
+                tprint(f"{self.prefix}  {i}/{len(vids)} video={r['video']} "
+                       f"{r['after']}/{r['videoSec']}s (target {r['target']})")
+            self.markVideoVerified(v.videoId, True)
+        done = sum(1 for r in results if (r["after"] or 0) >= r["target"] * 0.99)
+        print(f"*共享课 {RAC_id}: {done}/{len(results)} 个视频达到 {ratio} 倍目标", flush=True)
+        self.summarizeCourse(RAC_id)
+        return results
+
+    def cheatHikeCourse(self, course_id, ratio: float = 1.0, chunk: int = 600, delay: float = 0.4):
+        """### 整门校内课：逐个 file 用 saveStuStudyRecord 把 studyTime 顶到 ratio 倍"""
+        tprint = print if self.tree_view else lambda *a, **k: None
+        root = self.getHikeContext(course_id).root
+        leaves = [f for f in self._walkTreeLeaves(root) if f.get("dataType") == 3]
+        self.resetStats()
+        self.setTotalVideos(len(leaves))
+        for i, f_ in enumerate(leaves, start=1):
+            fid = f_.get("id")
+            total = int(float(f_.get("totalTime") or 0))
+            cur = int(float(f_.get("studyTime") or 0))
+            if total <= 0:
+                continue
+            target = int(min(total * min(ratio, self.CHEAT_MAX_RATIO), total * self.CHEAT_MAX_RATIO))
+            chunk = max(60, min(int(chunk), self.CHEAT_MAX_CHUNK))
+            start_date = int((time.time() - 30) * 1000)
+            sent = 0
+            while cur < target:
+                step = min(chunk, target - cur)
+                try:
+                    self.saveStuStudyRecord(course_id, fid, cur + step, cur, start_date)
+                except Exception as e:
+                    logger.warning(f"cheat hike report failed file={fid} at {cur}: {e}")
+                    break
+                sent += step
+                cur += step
+                if delay:
+                    time.sleep(delay)
+            got = None
+            with suppress(Exception):
+                got = self.hikeFileProgress(course_id, fid)
+            tprint(f"{self.prefix}  {i}/{len(leaves)} file={fid} {got} (target {target})")
+            self.markVideoVerified(fid, bool(got and got[2]))
+        self.summarizeCourse(course_id)
 
 # end of hike methods
 #######################################
