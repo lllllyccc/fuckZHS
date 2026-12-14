@@ -1692,7 +1692,10 @@ class Fucker:
             "value": int(value),
             "ext": json.dumps({"startTime": now - int(value) * 1000, "endTime": now}),
         }
-        return self._agentQuery("/ai-tools/ai/teach/add/log", body=body, method="POST", ok_code=None).data
+        ret = self._agentQuery("/ai-tools/ai/teach/add/log", body=body, method="POST", ok_code=None)
+        if int(ret.code or 0) != 200:
+            raise Exception(f"add/log 失败: code={ret.code} msg={ret.get('msg')}")
+        return ret.data
 
     # ---- 解析工具 ----
     @staticmethod
@@ -1731,6 +1734,25 @@ class Fucker:
         return out
 
     # ---- 主流程 ----
+    def getAgentOfficialProgress(self, course_id, agent_class_id):
+        """### 读课程列表里官网显示用的字段：learningProgress / finishTime / classCompletionPercent
+        官网判定“已完成”的条件是 learningProgress >= classCompletionPercent/100
+        """
+        try:
+            classes = self.getAgentClassList(course_id)
+        except Exception as e:
+            logger.debug(f"getAgentOfficialProgress failed: {e}")
+            return None
+        for it in classes:
+            if str(it.get("classId")) == str(agent_class_id):
+                raw = it.get("raw") or {}
+                return {
+                    "learningProgress": raw.get("learningProgress"),
+                    "finishTime": raw.get("finishTime"),
+                    "classCompletionPercent": it.get("classCompletionPercent"),
+                }
+        return None
+
     def fuckAgentClass(self, course_id: str, agent_class_id: str, biz_id: str = "",
                        term=None, class_name: str = ""):
         """### 刷一个智能体课堂：逐页标记已学 + 可选补时长"""
@@ -1804,14 +1826,22 @@ class Fucker:
             logger.info(f"agent class {name}: report study time {self.agent_duration}s (chunk {chunk}s)")
             while remaining > 0:
                 value = min(chunk, remaining)
-                try:
-                    self.reportAgentStudyTime(agent_class_id, biz_id, value, self.AGENT_STAT_VIDEO)
-                except Exception as e:
+                last_err = None
+                for _attempt in range(3):
+                    try:
+                        self.reportAgentStudyTime(agent_class_id, biz_id, value, self.AGENT_STAT_VIDEO)
+                        last_err = None
+                        break
+                    except Exception as e:
+                        last_err = e
+                        time.sleep(3)
+                if last_err is not None:
                     if chunk > 5:
                         chunk = max(5, chunk // 10)
-                        logger.warning(f"duration chunk {value}s rejected ({e}), retry with {chunk}s")
+                        logger.warning(f"duration chunk {value}s rejected ({last_err}), retry with {chunk}s")
                         continue
-                    logger.error(f"report study time failed, stop: {e}")
+                    logger.error(f"report study time failed, stop: {last_err}")
+                    print(f"*[注意] 学时上报失败（服务端返回错误），已停止补时长: {last_err}", flush=True)
                     break
                 reported += value
                 remaining -= value
@@ -1825,10 +1855,24 @@ class Fucker:
         with suppress(Exception):
             learned2 = self.getAgentProgress(agent_class_id, biz_id)
             percent = int(len(learned2) * 100 / max(1, len(all_ids)))
+        # 核对官网“已完成”判定：前端逻辑 learningProgress >= classCompletionPercent/100
+        official = self.getAgentOfficialProgress(course_id, agent_class_id)
+        if official:
+            lp = official.get("learningProgress")
+            th = official.get("classCompletionPercent") or 100
+            done_official = lp is not None and float(lp) >= min(1.0, float(th) / 100.0)
+            logger.info(f"agent class {name} official: learningProgress={lp} threshold={th}% "
+                        f"finishTime={official.get('finishTime')} -> {'DONE' if done_official else 'NOT DONE'}")
+            if not done_official:
+                print(f"*[注意] {name[:20]} 页进度 {percent}%，但官网 learningProgress={lp}"
+                      f"（阈值 {th}%，finishTime={official.get('finishTime')}）"
+                      f" -> 官网仍会显示未完成（Page 标记不会自动改写该字段）", flush=True)
+        else:
+            done_official = None
         logger.info(f"agent class {name} done: +{done} skip {skipped} fail {failed}, "
                     f"progress {percent}%, cost {time.time() - begin_time:.2f}s")
         return {"name": name, "pages": len(all_ids), "done": done, "skipped": skipped,
-                "failed": failed, "progress": percent}
+                "failed": failed, "progress": percent, "official": official}
 
     def probeAgentBackend(self, agent_class_id: str, biz_id: str = "", course_id: str = "", term=None):
         """

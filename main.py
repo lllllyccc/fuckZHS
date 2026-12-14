@@ -222,13 +222,20 @@ def _menu(parent):
             how = input("刷全部智能体课程？[Y/n] ").strip().lower()
         except EOFError:
             how = ""
+        cid = ""
         if how in ("n", "no"):
             try:
                 cid = input("智能体课程 courseId（留空=仍然全部）: ").strip()
             except EOFError:
                 cid = ""
-            return "agent", {"course_id": cid}
-        return "agent", {"course_id": ""}
+        try:
+            mins = input("补学习时长（分钟，回车=不补）: ").strip()
+        except EOFError:
+            mins = ""
+        dur = 0
+        with suppress(Exception):
+            dur = int(float(mins) * 60) if mins else 0
+        return "agent", {"course_id": cid, "duration": dur}
     if raw == "4":
         return "fetch", {}
     if raw in ("5", "q", "quit", "exit"):
@@ -254,7 +261,8 @@ if _auto_menu:
             args.agent = [_extra["course_id"]]
         else:
             args.agent_all = True
-        print("*模式：智能体课程", flush=True)
+        args.agent_duration = int(_extra.get("duration") or 0)
+        print(f"*模式：智能体课程（补时长 {args.agent_duration}s）", flush=True)
     elif _mode == "fetch":
         args.fetch = True
         print("*模式：只拉课程清单", flush=True)
